@@ -16,9 +16,17 @@ VENV="$BASE/venv"
 SRC_DIR="${0:A:h}"
 mkdir -p "$APP_CODE" "$HOME/Applications"
 
-pkill -f ableton_spacedrop_gui.py >/dev/null 2>&1 || true
+# Backup of the currently installed version (restore: copy the backup folder's files back into app/)
+if [[ -f "$APP_CODE/ableton_spacedrop_core.py" ]]; then
+  BACKUP="$BASE/app_backup_$(date +%Y%m%d_%H%M%S)"
+  cp -R "$APP_CODE" "$BACKUP"
+  echo "Backup of the previous version: $BACKUP"
+fi
 
-for f in ableton_spacedrop_core.py ableton_spacedrop_gui.py; do
+pkill -f ableton_spacedrop_gui.py >/dev/null 2>&1 || true
+pkill -f ableton_spacedrop_launch.py >/dev/null 2>&1 || true
+
+for f in ableton_spacedrop_core.py ableton_spacedrop_gui.py spacedrop_v6.py ableton_spacedrop_launch.py; do
   if [[ -f "$SRC_DIR/$f" ]]; then
     cp "$SRC_DIR/$f" "$APP_CODE/$f"
   else
@@ -42,6 +50,11 @@ echo "Installing dependencies (Pillow, numpy, pyobjc-framework-Cocoa) ..."
 
 echo "Running self-test ..."
 "$VENV/bin/python" "$APP_CODE/ableton_spacedrop_core.py" --selftest
+echo "Running v6 self-test ..."
+if ! "$VENV/bin/python" "$APP_CODE/spacedrop_v6.py" --selftest; then
+  echo "WARNING: v6 self-test failed. The app will start without the v6 extension."
+  rm -f "$APP_CODE/spacedrop_v6.py"
+fi
 
 "$VENV/bin/python" - <<'PY_BUNDLE'
 import os, shutil, plistlib, tempfile, subprocess
@@ -52,6 +65,7 @@ home = Path.home()
 base = home / "Library" / "Application Support" / "AbletonSpaceDrop"
 python = base / "venv" / "bin" / "python"
 gui = base / "app" / "ableton_spacedrop_gui.py"
+launch = base / "app" / "ableton_spacedrop_launch.py"
 icon_png = base / "icon.png"
 
 k, S = 4, 1024
@@ -92,7 +106,7 @@ if app.exists():
 (app / "Contents" / "MacOS").mkdir(parents=True)
 (app / "Contents" / "Resources").mkdir(parents=True)
 launcher = app / "Contents" / "MacOS" / "AbletonSpaceDrop"
-launcher.write_text('#!/bin/zsh\nexec "%s" "%s" "$@"\n' % (python, gui))
+launcher.write_text('#!/bin/zsh\nexec "%s" "%s" "%s" "$@"\n' % (python, launch, gui))
 launcher.chmod(0o755)
 
 tmp_dir = Path(tempfile.mkdtemp(prefix="asd_icon_"))
@@ -108,7 +122,7 @@ finally:
 
 plist = {
     "CFBundleName": "AbletonSpaceDrop", "CFBundleDisplayName": "Ableton SpaceDrop",
-    "CFBundleIdentifier": "local.abletonspacedrop", "CFBundleVersion": "5.1.7", "CFBundleShortVersionString": "5.1.7",
+    "CFBundleIdentifier": "local.abletonspacedrop", "CFBundleVersion": "6.0.0", "CFBundleShortVersionString": "6.0.0",
     "CFBundleExecutable": "AbletonSpaceDrop", "CFBundleIconFile": "AppIcon", "CFBundlePackageType": "APPL",
     "NSHighResolutionCapable": True,
     "CFBundleDocumentTypes": [{"CFBundleTypeName": "Ableton Live Set", "CFBundleTypeExtensions": ["als"],
