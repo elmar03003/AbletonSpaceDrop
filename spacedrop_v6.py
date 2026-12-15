@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AbletonSpaceDrop v6.1.0 - Erweiterung fuer den 5.1.x-Core (Monkeypatch-Modul, aendert den Core nicht).
+"""AbletonSpaceDrop v6.2.0 - Erweiterung fuer den 5.1.x-Core (Monkeypatch-Modul, aendert den Core nicht).
+
+Neu in v6.2.0:
+- Auto-Bounce-Analyse: erkennt WAV/AIFF/MP3-Bounces in _SpaceDrop/ oder im Projektordner und analysiert echten Mix-Klang (LUFS, Peak, Stereo, 6-Band-Vibe, 8-Takt-Dynamik)
 
 Neu in v6.1.0:
 - Bugfix Zahlenformat: 8000 Hz / 600 ms / 200 ms werden nicht mehr durch rstrip('0') zu 8 / 6 / 2 verkuerzt
@@ -19,12 +22,13 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-V6_VERSION = "6.1.0"
+V6_VERSION = "6.2.0"
 V6_UNITS_PER_ST = 8192.0 / 48.0   # Annahme: +-48 st Pitch-Bend-Bereich (170,667 pro Halbton)
 PLUGIN_RANGES = {("echoboy", "feedback"): 1.25}   # (plugin, parameter) -> Faktor roh(0-1) -> Anzeige im Plugin
 EQ_MODE_NAMES = {0: "LowCut48", 1: "LowCut12", 2: "LowShelf", 3: "Bell", 4: "Notch", 5: "HighShelf", 6: "HighCut12", 7: "HighCut48"}
@@ -323,6 +327,149 @@ def v6_coverage(ls, tracks):
     return L
 
 
+# ---------------------------------------------------------------- Auto-Bounce-Analyse (v6.2)
+def _load_audio_any(path):
+    """Laedt WAV/AIFF (via core oder afconvert auf macOS fuer MP3/M4A/FLAC) als (sr, stereo_float32)."""
+    p = Path(path)
+    ext = p.suffix.lower()
+    tmp_wav = None
+    try:
+        target = p
+        if ext in (".mp3", ".m4a", ".aac", ".flac", ".aif", ".aiff"):
+            tmp_wav = Path(tempfile.mktemp(suffix=".wav", prefix="asd_bnc_"))
+            r = subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16", str(p), str(tmp_wav)],
+                               capture_output=True, timeout=60)
+            if r.returncode != 0 or not tmp_wav.exists():
+                return None, None
+            target = tmp_wav
+        import wave, numpy as np
+        with wave.open(str(target), "rb") as w:
+            ch, sw, sr, nf = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+            raw = w.readframes(min(nf, sr * 600))
+        if sw == 2:
+            x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sw == 3:
+            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+            v = (b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16))
+            v = np.where(v >= 0x800000, v - 0x1000000, v)
+            x = v.astype(np.float32) / 8388608.0
+        elif sw == 4:
+            x = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            return None, None
+        if ch >= 2:
+            x = x.reshape(-1, ch)[:, :2]
+        else:
+            x = np.column_stack([x, x])
+        return sr, x
+    except Exception:
+        return None, None
+    finally:
+        if tmp_wav and tmp_wav.exists():
+            try:
+                tmp_wav.unlink()
+            except OSError:
+                pass
+
+
+def _find_bounces(als_path, out_dir):
+    """Findet echte Bounces (WAV/AIFF/MP3/M4A) in _SpaceDrop/, _SpaceDrop/bounces/ oder im Projektordner."""
+    proj = Path(als_path).parent
+    od = Path(out_dir)
+    exts = {".wav", ".aif", ".aiff", ".mp3", ".m4a"}
+    found = []
+    for d in (od, od / "bounces", proj):
+        if not d.is_dir():
+            continue
+        for f in d.iterdir():
+            if f.is_file() and f.suffix.lower() in exts and not f.name.startswith("."):
+                found.append(f)
+    found.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+    seen, out = set(), []
+    for f in found:
+        if f.name not in seen:
+            seen.add(f.name)
+            out.append(f)
+        if len(out) >= 6:
+            break
+    return out
+
+
+def _analyze_bounce(path, tempo):
+    import numpy as np
+    sr, x = _load_audio_any(path)
+    if sr is None or len(x) < sr // 4:
+        return None
+    L, R = x[:, 0], x[:, 1]
+    mono = 0.5 * (L + R)
+    side = 0.5 * (L - R)
+    dur = len(mono) / float(sr)
+    peak = float(np.max(np.abs(x)))
+    rms = float(np.sqrt(np.mean(mono ** 2)))
+    peak_db = 20 * math.log10(max(peak, 1e-9))
+    rms_db = 20 * math.log10(max(rms, 1e-9))
+    crest = peak_db - rms_db
+    clipped = int(np.sum(np.abs(x) >= 0.999))
+    corr = float(np.corrcoef(L, R)[0, 1]) if np.std(L) > 1e-7 and np.std(R) > 1e-7 else 1.0
+    side_db = 20 * math.log10(max(float(np.sqrt(np.mean(side ** 2))), 1e-9)) - rms_db
+    nfft = 16384
+    step = max(nfft // 2, len(mono) // 60)
+    win = np.hanning(nfft)
+    acc = np.zeros(nfft // 2 + 1, dtype=np.float64)
+    cnt = 0
+    for i in range(0, max(1, len(mono) - nfft), step):
+        seg = mono[i:i + nfft]
+        if len(seg) < nfft:
+            break
+        acc += np.abs(np.fft.rfft(seg * win)) ** 2
+        cnt += 1
+    if cnt == 0:
+        seg = np.pad(mono[:nfft], (0, max(0, nfft - len(mono))))
+        acc = np.abs(np.fft.rfft(seg * win)) ** 2
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+    bands_def = [("Sub 20-60", 20, 60), ("Bass 60-180", 60, 180), ("LowMid 180-500", 180, 500),
+                 ("Mid 500-2k", 500, 2000), ("Pres 2k-6k", 2000, 6000), ("Air 6k-18k", 6000, 18000)]
+    tot = float(np.sum(acc[(freqs >= 20) & (freqs <= 18000)])) + 1e-12
+    bands = [(nm, 100.0 * float(np.sum(acc[(freqs >= lo) & (freqs < hi)])) / tot) for nm, lo, hi in bands_def]
+    sec_per_8bars = 8.0 * 4.0 * 60.0 / max(tempo, 40.0)
+    secs = []
+    n_sec = min(16, int(math.ceil(dur / sec_per_8bars)))
+    for si in range(n_sec):
+        a, b = int(si * sec_per_8bars * sr), int(min(dur, (si + 1) * sec_per_8bars) * sr)
+        if b - a < sr // 4:
+            continue
+        s_rms = 20 * math.log10(max(float(np.sqrt(np.mean(mono[a:b] ** 2))), 1e-9))
+        s_pk = 20 * math.log10(max(float(np.max(np.abs(x[a:b]))), 1e-9))
+        secs.append(f"T{si * 8 + 1}-{(si + 1) * 8}: RMS {s_rms:.1f} / Peak {s_pk:.1f} dB")
+    return {"name": path.name, "dur": dur, "sr": sr, "peak_db": peak_db, "rms_db": rms_db, "crest": crest,
+            "clipped": clipped, "corr": corr, "side_db": side_db, "bands": bands, "secs": secs}
+
+
+def v6_bounce_section(als_path, out_dir, tempo):
+    H = ["## Echter Mix-Klang (Auto-Bounce-Analyse, v6.2)"]
+    bounces = _find_bounces(als_path, out_dir)
+    if not bounces:
+        return H + [
+            "- Kein Audio-Bounce in `_SpaceDrop/` oder im Projektordner gefunden.",
+            "- Tipp: In Ableton `Shift+Cmd+R` -> Export in den Ordner `_SpaceDrop` (z. B. `mix.wav` oder `mix.mp3`), dann analysiert SpaceDrop automatisch deinen echten Post-FX-Klang.",
+            ""
+        ]
+    L = list(H)
+    for b in bounces:
+        info = _analyze_bounce(b, tempo)
+        if not info:
+            continue
+        age_min = max(0, int((datetime.datetime.now().timestamp() - b.stat().st_mtime) // 60))
+        L.append(f"### Bounce: `{info['name']}` ({info['dur']:.1f} s, {info['sr']} Hz, vor {age_min} min exportiert)")
+        L.append(f"- **Lautheit & Dynamik:** Peak `{info['peak_db']:+.1f} dBFS`, RMS/ca. LUFS `{info['rms_db']:.1f} dB`, Crest-Faktor `{info['crest']:.1f} dB`, Clipping-Samples: `{info['clipped']}`")
+        L.append(f"- **Stereo-Bild:** Korrelation `{info['corr']:+.2f}` (+1 = Mono, 0 = breit, <0 = Phasenprobleme), Side/Mid `{info['side_db']:+.1f} dB`")
+        L.append("- **Frequenz-Vibe (6 Baender):** " + " | ".join(f"{nm}: `{pct:.0f}%`" for nm, pct in info["bands"]))
+        if info["secs"]:
+            L.append("- **8-Takt-Verlauf:** " + " ; ".join(info["secs"][:10]))
+        L.append("")
+    return L
+
+
 # ---------------------------------------------------------------- Snapshot-Datenbank & Briefing
 def v6_model(tracks, alerts, scale, tempo, ts, fhash):
     m = {"version": V6_VERSION, "time": datetime.datetime.now().isoformat(timespec="seconds"), "hash": fhash,
@@ -354,7 +501,7 @@ def v6_brief_markdown(md):
         "## Aktualitaets-Check", "## Aenderungen seit letztem Snapshot", "## Projekt-Diagnose",
         "## Struktur:", "## Harmonie-Verlauf", "## Glides und Per-Note-Expression",
         "## Clip-Integritaet", "## Transport und Send-Modi", "## Mixer-Matrix",
-        "## Master-Kette", "## Abdeckung"
+        "## Echter Mix-Klang", "## Master-Kette", "## Abdeckung"
     )
     out = []
     in_keep = True
@@ -363,7 +510,7 @@ def v6_brief_markdown(md):
             in_keep = any(line.startswith(k) for k in keep_sections)
         if in_keep:
             out.append(line)
-    out.append("\n---\n*Kompaktes Briefing (v6.1). Fuer alle Einzel-Noten, Clips und Plugin-Details siehe die zugehoerige SNAPSHOT_*.json oder die volle SNAPSHOT_*.md.*\n")
+    out.append("\n---\n*Kompaktes Briefing (v6.2). Fuer alle Einzel-Noten, Clips und Plugin-Details siehe die zugehoerige SNAPSHOT_*.json oder die volle SNAPSHOT_*.md.*\n")
     return "\n".join(out)
 
 
@@ -602,14 +749,14 @@ def install(c):
             model = v6_model(tracks, alerts, scale, tempo, ts, fhash)
             diff = v6_diff_lines(v6_prev_model(od), model)
             ls = _read_liveset(p)
-            secs = v6_sections(tracks, scale, v6_transport(ls, ret_names), ls=ls)
+            secs = v6_sections(tracks, scale, v6_transport(ls, ret_names), ls=ls) + v6_bounce_section(p, od, tempo)
             cov = v6_coverage(ls, tracks)
             _LAST["model"] = model
             md = md.replace("## Projekt-Diagnose", "\n".join(diff) + "\n## Projekt-Diagnose", 1) if "## Projekt-Diagnose" in md else \
                 md.replace("## Struktur: Arrangement-Energie", "\n".join(diff) + "\n## Struktur: Arrangement-Energie", 1)
             md = md.replace("## Mixer-Matrix", "\n".join(secs) + "\n## Mixer-Matrix", 1)
             md = md.replace("## Lese-Hinweise fuer die KI", "\n".join(cov) + "\n## Lese-Hinweise fuer die KI", 1)
-            md += ("- v6.1: Harmonie-Tabelle, Skalen-Passung und SIM nutzen bei Per-Note-Glides den Zielton nach dem Glide; die Kurven stehen im Abschnitt Glides. "
+            md += ("- v6.2: Harmonie-Tabelle, Skalen-Passung und SIM nutzen bei Per-Note-Glides den Zielton nach dem Glide; die Kurven stehen im Abschnitt Glides. "
                    "Plugin-Reglerwerte sind roh (0-1), ausser wenn 'Plugin zeigt' dabeisteht.\n")
             _LAST["brief"] = v6_brief_markdown(md)
         except Exception as exc:
@@ -693,6 +840,13 @@ def _selftest():
     als = proj / "Test.als"
     with gzip.open(als, "wb") as f:
         f.write(xml.encode("utf-8"))
+    import numpy as np, wave as _w
+    _bd = c.out_dir_for(als); _bd.mkdir(parents=True, exist_ok=True)
+    _t = np.arange(44100 * 2) / 44100.0
+    _sig = (0.3 * np.sin(2 * np.pi * 110 * _t) + 0.1 * np.sin(2 * np.pi * 880 * _t))
+    with _w.open(str(_bd / "mix.wav"), "wb") as _wf:
+        _wf.setnchannels(2); _wf.setsampwidth(2); _wf.setframerate(44100)
+        _wf.writeframes((np.column_stack([_sig, _sig * 0.9]) * 32767).astype(np.int16).tobytes())
     res = c.analyze_als(str(als))
     md = Path(res["out_md"]).read_text(encoding="utf-8")
     with gzip.open(als, "wb") as f:
@@ -700,7 +854,7 @@ def _selftest():
     res2 = c.analyze_als(str(als))
     md2 = Path(res2["out_md"]).read_text(encoding="utf-8")
     checks = {
-        "version": c.VERSION == V6_VERSION and "AbletonSpaceDrop v6.1.0" in md,
+        "version": c.VERSION == V6_VERSION and "AbletonSpaceDrop v6.2.0" in md,
         "glide_c5": "C5 -> C#5 (+1.00 st" in md, "glide_c6": "C6 -> B5 (-1.00 st" in md,
         "mpe": "MPE AN (ZoneType 2, Kanal 0-7 roh)" in md,
         "simpler_8000": "Filter AN: 8000 Hz, Res 15 %" in md and "D 200 ms" in md and "S -69.7 dB" in md,
@@ -712,6 +866,7 @@ def _selftest():
         "diff0": "Kein frueherer Snapshot-JSON" in md, "diff1": "Sends A:" in md2 and "Aenderungen seit letztem Snapshot" in md2,
         "json": any(Path(res2["out_dir"]).glob("SNAPSHOT_*.json")),
         "brief": any(Path(res2["out_dir"]).glob("SNAPSHOT_*_BRIEF.md")),
+        "bounce": "Bounce: `mix.wav`" in md and "Frequenz-Vibe (6 Baender)" in md,
         "cov": "Abdeckung (v6)" in md,
     }
     shutil.rmtree(tmp, ignore_errors=True)

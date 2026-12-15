@@ -1,5 +1,9 @@
 # Changelog
 
+## 6.2.0 - 2026-12-15
+
+- **Auto-Bounce-Analyse:** Erkennt automatisch WAV-, AIFF-, MP3- und M4A-Bounces in `_SpaceDrop/`, `_SpaceDrop/bounces/` oder im Projektordner und schreibt den echten Post-FX-Mix-Klang (Peak, RMS/ca. LUFS, Crest-Faktor, Clipping, Stereokorrelation, Side/Mid, 6-Band-Frequenz-Vibe und 8-Takt-Verlauf) direkt in den Snapshot und ins kompakte `*_BRIEF.md`.
+
 ## 6.1.0 - 2026-12-15
 
 - **Bugfix Simpler-Zahlen:** `_f(v, 0)` schneidet bei ganzen Zahlen keine Nullen mehr ab (`8000 Hz`, `600 ms`, `200 ms` statt `8 Hz`, `6 ms`, `2 ms`).
