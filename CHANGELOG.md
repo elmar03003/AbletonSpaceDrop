@@ -1,5 +1,10 @@
 # Changelog
 
+## 6.3.0 - 2026-12-15
+
+- **All-Tracks-Bounce-Matrix:** Erkennt bis zu 64 Audio-Bounces (Master + alle Einzelspuren, Gruppen & Returns) in jedem gaengigen Format (WAV, AIFF, MP3, M4A, AAC, FLAC, OGG, OPUS, CAF via macOS `afconvert` / `ffmpeg`) — egal ob in `_SpaceDrop/`, `_SpaceDrop/bounces/`, direkt im Projektordner oder in einem Unterordner neben `_SpaceDrop`.
+- **Kompakte Stem-Klang-Tabelle:** Fasst alle Spuren in einer uebersichtlichen Markdown-Tabelle (Peak, RMS/LUFS, Crest, Clipping, Stereokorrelation, Side/Mid, 6-Band-Spektrum) im Snapshot und `*_BRIEF.md` zusammen und speichert alle Detaildaten inkl. 8-Takt-Verlauf in `SNAPSHOT_*.json`.
+
 ## 6.2.0 - 2026-12-15
 
 - **Auto-Bounce-Analyse:** Erkennt automatisch WAV-, AIFF-, MP3- und M4A-Bounces in `_SpaceDrop/`, `_SpaceDrop/bounces/` oder im Projektordner und schreibt den echten Post-FX-Mix-Klang (Peak, RMS/ca. LUFS, Crest-Faktor, Clipping, Stereokorrelation, Side/Mid, 6-Band-Frequenz-Vibe und 8-Takt-Verlauf) direkt in den Snapshot und ins kompakte `*_BRIEF.md`.
