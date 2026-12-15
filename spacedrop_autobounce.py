@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-'''AbletonSpaceDrop v6.4 - 1-Klick Auto-Bounce + Analyse (macOS GUI-Automation mit Fallbacks).
+'''AbletonSpaceDrop v6.4.1 - 1-Klick Auto-Bounce + Analyse (macOS GUI-Automation mit Fallbacks).
 
 Sicherheit:
 - Aendert die .als-Datei NIEMALS direkt (ruft nur Abletons eigenes Cmd+S und Shift+Cmd+R auf).
-- Prueft zuerst macOS Bedienungshilfen (Accessibility) und oeffnet bei Bedarf direkt die richtigen Systemeinstellungen.
+- Prueft zuerst per macOS-Systemabfrage (AXIsProcessTrusted), ob Bedienungshilfen erlaubt sind, und oeffnet bei Bedarf direkt die richtigen Systemeinstellungen.
 - Wenn Auto-Bounce nicht moeglich ist (z. B. Ableton laeuft nicht oder Export-Dialog abgebrochen),
   faellt es sauber auf eine reine Analyse oder eine klare Schritt-fuer-Schritt-Anleitung zurueck.
 '''
@@ -25,15 +25,47 @@ def _osascript(script, timeout=15):
         return False, "", str(exc)
 
 
+def _ax_trusted(prompt=False):
+    """Fragt macOS direkt, ob DIESER Prozess Bedienungshilfen nutzen darf (mit optionalem System-Dialog)."""
+    try:
+        import ctypes
+        ax = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        ax.AXIsProcessTrusted.restype = ctypes.c_bool
+        if not prompt:
+            return bool(ax.AXIsProcessTrusted())
+        cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        key = ctypes.c_void_p.in_dll(ax, "kAXTrustedCheckOptionPrompt")
+        val = ctypes.c_void_p.in_dll(cf, "kCFBooleanTrue")
+        kcb = ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"))
+        vcb = ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryValueCallBacks"))
+        cf.CFDictionaryCreate.restype = ctypes.c_void_p
+        cf.CFDictionaryCreate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+                                          ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+        keys = (ctypes.c_void_p * 1)(key.value)
+        vals = (ctypes.c_void_p * 1)(val.value)
+        d = cf.CFDictionaryCreate(None, keys, vals, 1, kcb, vcb)
+        ax.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
+        ax.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
+        return bool(ax.AXIsProcessTrustedWithOptions(d))
+    except Exception:
+        return None
+
+
 def check_accessibility():
-    '''Prueft, ob System Events Tastatursteuerung (Bedienungshilfen) erlaubt ist.'''
-    ok, out, err = _osascript('tell application "System Events" to get UI elements enabled')
-    if ok and out.lower() == "true":
+    """True nur, wenn macOS die Freigabe wirklich erteilt hat (Systemabfrage, kein Raten)."""
+    t = _ax_trusted(prompt=False)
+    if t is True:
         return True, ""
-    ok2, _, err2 = _osascript('tell application "System Events" to get name of first process whose frontmost is true')
-    if ok2:
-        return True, ""
-    return False, err or err2 or "Bedienungshilfen nicht aktiviert"
+    if t is False:
+        _ax_trusted(prompt=True)  # loest den macOS-Dialog aus und traegt die App in die Liste ein
+        return False, "Bedienungshilfen nicht erlaubt"
+    return True, ""  # Systemabfrage nicht moeglich -> Fehlererkennung beim Ausfuehren uebernimmt
+
+
+def _is_permission_error(err):
+    e = (err or "").lower()
+    return ("1002" in e or "not allowed to send keystrokes" in e or "assistive" in e or "-25211" in e
+            or "not allowed assistive" in e or "-1743" in e or "not authorized" in e)
 
 
 def open_accessibility_settings():
@@ -66,13 +98,13 @@ def trigger_ableton_bounce(als_path, out_dir, status_cb=None):
         open_accessibility_settings()
         return False, (
             "ACCESSIBILITY_REQUIRED|"
-            "macOS Bedienungshilfen (Accessibility) sind fuer AbletonSpaceDrop noch nicht erlaubt.\n\n"
-            "Ich habe dir die richtigen Systemeinstellungen gerade geoeffnet!\n"
-            "So aktivierst du es in 5 Sekunden:\n"
-            "1. Klicke unten links ggf. auf das Schloss (Passwort/Touch ID).\n"
-            "2. Zieh 'AbletonSpaceDrop.app' aus deinem Programme-Ordner direkt in die Liste\n"
-            "   (oder schalte den Schalter neben AbletonSpaceDrop / Python / Terminal auf AN).\n"
-            "3. Starte den Auto-Bounce danach einfach nochmal."
+            "macOS erlaubt AbletonSpaceDrop noch nicht, Tasten zu senden. Das ist eine einmalige Freigabe.\n\n"
+            "Ich habe die Systemeinstellungen geoeffnet:\n"
+            "1. Datenschutz & Sicherheit -> Bedienungshilfen: Schalter bei 'AbletonSpaceDrop' (oder 'python3') auf AN.\n"
+            "   Steht die App nicht in der Liste: auf '+' klicken, dann ~/Applications -> AbletonSpaceDrop.app waehlen.\n"
+            "2. AbletonSpaceDrop komplett beenden (Cmd+Q) und neu starten - macOS uebernimmt die Freigabe erst dann.\n"
+            "3. Auto-Bounce erneut klicken. Falls macOS fragt 'AbletonSpaceDrop moechte System Events steuern': Erlauben.\n\n"
+            "Ohne Freigabe geht es trotzdem: In Ableton Shift+Cmd+R druecken und nach _SpaceDrop/bounces exportieren, dann hier nur analysieren."
         )
 
     proc = find_running_ableton()
@@ -122,6 +154,17 @@ def trigger_ableton_bounce(als_path, out_dir, status_cb=None):
     ]
     ok, _, err = _osascript("\n".join(lines), timeout=30)
     if not ok:
+        if _is_permission_error(err):
+            _ax_trusted(prompt=True)
+            open_accessibility_settings()
+            return False, (
+                "ACCESSIBILITY_REQUIRED|"
+                "macOS hat das Tastensenden blockiert (Fehler 1002).\n\n"
+                "1. In den geoeffneten Einstellungen (Bedienungshilfen) AbletonSpaceDrop / python3 auf AN stellen.\n"
+                "   Nicht in der Liste? '+' klicken -> ~/Applications -> AbletonSpaceDrop.app.\n"
+                "2. AbletonSpaceDrop beenden (Cmd+Q) und neu starten.\n"
+                "3. Auto-Bounce erneut klicken und eine evtl. Automations-Abfrage mit Erlauben bestaetigen."
+            )
         return False, f"Ableton-Steuerung fehlgeschlagen: {err}\nFallback: Druecke in Ableton manuell Shift+Cmd+R -> Export."
 
     log("Ableton rendert... warte auf fertige Bounces...")
