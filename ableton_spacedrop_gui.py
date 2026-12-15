@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AbletonSpaceDrop v5.1 GUI - native macOS AppKit (Liquid-Glass-Vibrancy, SpaceDrop-Stil, Violett)."""
+"""AbletonSpaceDrop v6.4 GUI - native macOS AppKit (Liquid-Glass-Vibrancy, SpaceDrop-Stil, Violett)."""
 import subprocess
 import sys
 import threading
@@ -16,6 +16,10 @@ from PyObjCTools import AppHelper
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ableton_spacedrop_core as core
+try:
+    import spacedrop_autobounce as autobounce
+except Exception:
+    autobounce = None
 
 ICON_PATH = Path.home() / "Library" / "Application Support" / "AbletonSpaceDrop" / "icon.png"
 LOG_FILE = Path.home() / "Library" / "Logs" / "AbletonSpaceDrop.log"
@@ -177,7 +181,7 @@ class AppController(NSObject):
                 icon.setImage_(img)
         root.addSubview_(icon)
         root.addSubview_(label("Ableton SpaceDrop", 84, 26, 540, 30, 23, True))
-        root.addSubview_(label("Projekt oder .als reinziehen - Deep-Export mit Spektrogramm f\u00fcr JEDE Spur, ohne Bouncen.", 84, 58, 560, 18, 12, False, NSColor.secondaryLabelColor()))
+        root.addSubview_(label("Projekt oder .als reinziehen - Deep-Export mit All-Tracks Auto-Bounce & Spektrogramm.", 84, 58, 560, 18, 12, False, NSColor.secondaryLabelColor()))
 
         self.drop = DropZoneView.alloc().initWithFrame_(NSMakeRect(28, H - 262, W - 56, 170))
         self.drop.configure(self.start_file)
@@ -196,17 +200,18 @@ class AppController(NSObject):
         t.setFont_(NSFont.boldSystemFontOfSize_(18))
         t.setAlignment_(1)
         self.drop.addSubview_(t)
-        s = NSTextField.labelWithString_(".als-Datei oder Projektordner \u00b7 Plugins \u00b7 Automationen \u00b7 MIDI \u00b7 Spektrogramme \u00b7 Freeze")
+        s = NSTextField.labelWithString_(".als-Datei oder Projektordner \u00b7 Plugins \u00b7 Automationen \u00b7 MIDI \u00b7 Bounces \u00b7 Freeze")
         s.setFrame_(NSMakeRect(0, 34, W - 56, 18))
         s.setFont_(NSFont.systemFontOfSize_(12))
         s.setTextColor_(NSColor.secondaryLabelColor())
         s.setAlignment_(1)
         self.drop.addSubview_(s)
 
-        self.pick_btn = self.button(root, "Ausw\u00e4hlen \u2026", 28, 282, 120, "chooseFile:", primary=True)
-        self.open_btn = self.button(root, "Zielordner", 156, 282, 110, "openFolder:", enabled=False)
-        self.report_btn = self.button(root, "Snapshot", 274, 282, 100, "openMd:", enabled=False)
-        self.delete_btn = self.button(root, "Hochgeladen \u2192 L\u00f6schen", 382, 282, 270, "trashOutput:", enabled=False)
+        self.pick_btn = self.button(root, "Ausw\u00e4hlen \u2026", 28, 282, 108, "chooseFile:", primary=True)
+        self.bounce_btn = self.button(root, "Auto-Bounce", 144, 282, 118, "autoBounce:", enabled=(autobounce is not None))
+        self.open_btn = self.button(root, "Ordner", 270, 282, 82, "openFolder:", enabled=False)
+        self.report_btn = self.button(root, "Snapshot", 360, 282, 92, "openMd:", enabled=False)
+        self.delete_btn = self.button(root, "Hochgeladen \u2192 L\u00f6schen", 460, 282, 192, "trashOutput:", enabled=False)
 
         self.auto = self.switch(root, "Zielordner nach dem Export automatisch im Finder zeigen", 318, True)
         self.watch = self.switch(root, "Automatisch neu exportieren, sobald das Projekt gespeichert (Cmd+S) oder eingefroren wird", 342, False)
@@ -242,7 +247,7 @@ class AppController(NSObject):
         self.log_view.setAutoresizingMask_(2)
         scroll.setDocumentView_(self.log_view)
         root.addSubview_(scroll)
-        self.log("Bereit. Lege eine .als-Datei oder deinen Projektordner oben ab.", dim=True)
+        self.log("Bereit. Lege eine .als-Datei oben ab oder klicke 'Auto-Bounce' fuer 1-Klick-Export aus Ableton.", dim=True)
         self.window.makeKeyAndOrderFront_(None)
 
     @objc.python_method
@@ -270,7 +275,7 @@ class AppController(NSObject):
             self.run_sig = core.project_signature(path)
         except Exception:
             self.run_sig = None
-        for b in (self.pick_btn, self.open_btn, self.report_btn, self.delete_btn):
+        for b in (self.pick_btn, self.bounce_btn, self.open_btn, self.report_btn, self.delete_btn):
             b.setEnabled_(False)
         self.log_view.setString_("")
         self.next_hint.setStringValue_("")
@@ -305,6 +310,8 @@ class AppController(NSObject):
     def finish(self, res, err, auto):
         self.busy = False
         self.pick_btn.setEnabled_(True)
+        if autobounce is not None:
+            self.bounce_btn.setEnabled_(True)
         self.current.setStringValue_("")
         if err:
             self.status.setStringValue_("Fehler beim Export")
@@ -315,15 +322,74 @@ class AppController(NSObject):
         self.set_cards(res)
         self.progress.setDoubleValue_(100)
         self.status.setStringValue_(f"Fertig \u00b7 {res['tempo']:.0f} BPM \u00b7 {res['scale']} \u00b7 {res['size_kb']:.0f} KB")
-        hint = "N\u00e4chster Schritt: die neue SNAPSHOT_*.md aus dem Ordner _SpaceDrop in deinen Perplexity Space ziehen (\u00e4ltere Snapshots liegen in archiv/ und k\u00f6nnen im Space gel\u00f6scht werden)."
-        if res["need_freeze"]:
-            hint += " Jede Spur hat eine automatische SIM-Analyse. Optional f\u00fcr exakten Plugin-Klang: Spuren einfrieren (Freeze Track) + Cmd+S."
+        hint = "N\u00e4chster Schritt: die neue SNAPSHOT_*_BRIEF.md aus dem Ordner _SpaceDrop in deinen Perplexity Space ziehen."
         self.next_hint.setStringValue_(hint)
         self.log(f"Gespeichert: {Path(self.last_md).name}", color=NSColor.systemGreenColor())
         for b in (self.open_btn, self.report_btn, self.delete_btn):
             b.setEnabled_(True)
         if self.auto.state() == 1 and not auto:
             subprocess.run(["open", "-R", self.last_md], check=False)
+
+    def autoBounce_(self, sender):
+        if self.busy or autobounce is None:
+            return
+        als = self.als
+        if not als or not Path(als).exists():
+            panel = NSOpenPanel.openPanel()
+            panel.setCanChooseFiles_(True)
+            panel.setCanChooseDirectories_(True)
+            panel.setPrompt_("Auto-Bounce starten")
+            if panel.runModal() != 1:
+                return
+            als = core.find_als(str(panel.URLs()[0].path()))
+            if not als:
+                self.log("Keine .als-Datei gefunden.", color=NSColor.systemRedColor())
+                return
+            self.als = als
+        self.busy = True
+        for b in (self.pick_btn, self.bounce_btn, self.open_btn, self.report_btn, self.delete_btn):
+            b.setEnabled_(False)
+        self.progress.setDoubleValue_(10)
+        self.status.setStringValue_("Auto-Bounce in Ableton Live \u2026")
+        self.log("Starte 1-Klick Auto-Bounce (Cmd+S -> Shift+Cmd+R -> _SpaceDrop/bounces/)...", dim=True)
+
+        def _status(msg):
+            AppHelper.callAfter(self.current.setStringValue_, msg[:90])
+            AppHelper.callAfter(self.log, msg, True)
+
+        def _worker():
+            od = core.out_dir_for(Path(als))
+            ok, msg = autobounce.trigger_ableton_bounce(als, od, status_cb=_status)
+            AppHelper.callAfter(self._after_autobounce, als, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @objc.python_method
+    def _after_autobounce(self, als, ok, msg):
+        self.busy = False
+        self.pick_btn.setEnabled_(True)
+        self.bounce_btn.setEnabled_(True)
+        if ok:
+            self.log(msg, color=NSColor.systemGreenColor())
+            self.start_file(als, auto=False)
+            return
+        alert = NSAlert.alloc().init()
+        if msg.startswith("ACCESSIBILITY_REQUIRED|"):
+            alert.setMessageText_("Einmalige macOS-Freigabe n\u00f6tig (Bedienungshilfen)")
+            alert.setInformativeText_(msg.split("|", 1)[1])
+            alert.addButtonWithTitle_("Einstellungen erneut \u00f6ffnen")
+            alert.addButtonWithTitle_("OK")
+            if alert.runModal() == 1000:
+                autobounce.open_accessibility_settings()
+        else:
+            alert.setMessageText_("Auto-Bounce Hinweis (Fallback)")
+            alert.setInformativeText_(msg)
+            alert.addButtonWithTitle_("Trotzdem nur .als analysieren")
+            alert.addButtonWithTitle_("Abbrechen")
+            if alert.runModal() == 1000:
+                self.start_file(als, auto=False)
+                return
+        self.status.setStringValue_("Bereit.")
 
     def tick_(self, timer):
         if self.busy or not self.als or self.watch.state() != 1:

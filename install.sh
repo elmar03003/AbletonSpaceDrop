@@ -26,7 +26,7 @@ fi
 pkill -f ableton_spacedrop_gui.py >/dev/null 2>&1 || true
 pkill -f ableton_spacedrop_launch.py >/dev/null 2>&1 || true
 
-for f in ableton_spacedrop_core.py ableton_spacedrop_gui.py spacedrop_v6.py ableton_spacedrop_launch.py; do
+for f in ableton_spacedrop_core.py ableton_spacedrop_gui.py spacedrop_v6.py spacedrop_autobounce.py ableton_spacedrop_launch.py; do
   if [[ -f "$SRC_DIR/$f" ]]; then
     cp "$SRC_DIR/$f" "$APP_CODE/$f"
   else
@@ -122,7 +122,7 @@ finally:
 
 plist = {
     "CFBundleName": "AbletonSpaceDrop", "CFBundleDisplayName": "Ableton SpaceDrop",
-    "CFBundleIdentifier": "local.abletonspacedrop", "CFBundleVersion": "6.0.0", "CFBundleShortVersionString": "6.0.0",
+    "CFBundleIdentifier": "local.abletonspacedrop", "CFBundleVersion": "6.4.0", "CFBundleShortVersionString": "6.4.0",
     "CFBundleExecutable": "AbletonSpaceDrop", "CFBundleIconFile": "AppIcon", "CFBundlePackageType": "APPL",
     "NSHighResolutionCapable": True,
     "CFBundleDocumentTypes": [{"CFBundleTypeName": "Ableton Live Set", "CFBundleTypeExtensions": ["als"],
