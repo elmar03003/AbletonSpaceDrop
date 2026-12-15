@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.1.0 - 2026-12-15
+
+- **Bugfix Simpler-Zahlen:** `_f(v, 0)` schneidet bei ganzen Zahlen keine Nullen mehr ab (`8000 Hz`, `600 ms`, `200 ms` statt `8 Hz`, `6 ms`, `2 ms`).
+- **Clip-Automation aufgeloest:** Ziel-IDs werden ueber die Parameter-Map in echte Parameternamen aufgeloest inkl. Wertebereich (z.B. `Omnisphere:Cutoff, 2 Punkte, Bereich 0.2..0.8`).
+- **Zwei-Schichten-Export:** Neben dem Voll-Snapshot entsteht automatisch ein kompaktes KI-Briefing (`SNAPSHOT_*_BRIEF.md`, ~8-15 KB) sowie eine erweiterte `SNAPSHOT_*.json` inkl. aller Roh-Noten und Glide-Details fuer gezielte Python-Abfragen.
+
 ## 6.0.0 - 2026-12-08
 
 Added as an extension module (`spacedrop_v6.py`). The 5.1.x core is unchanged; `ableton_spacedrop_launch.py` loads the extension at start-up. If the extension fails to load, the app simply runs as 5.1.7.

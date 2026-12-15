@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AbletonSpaceDrop v6 - Erweiterung fuer den 5.1.x-Core (Monkeypatch-Modul, aendert den Core nicht).
+"""AbletonSpaceDrop v6.1.0 - Erweiterung fuer den 5.1.x-Core (Monkeypatch-Modul, aendert den Core nicht).
 
-Neu in v6.0.0:
-- Per-Note-Glides (Pitch-Expression): Harmonie, Fremdton-Pruefung und SIM nutzen den Zielton nach dem Glide
-- MPE-Flags je Geraet, Simpler mit allen Filter-/Amp-/Pitch-Werten in Einheiten, EQ-Modus-Namen
-- Plugin-Skalierung (roh 0-1 -> Anzeige im Plugin, Tabelle PLUGIN_RANGES, z.B. EchoBoy Feedback x1.25)
-- Clip-Integritaet: abgeschnittene Loop-Inhalte, Noten hinter dem Clip-Ende, Ueberlappungen, Clip-Automationen
-- Transport (Loop-Klammer, Punch) und Send-Modi (Pre/Post)
-- Snapshot-Vergleich: SNAPSHOT_*.json neben jedem Snapshot, Abschnitt "Aenderungen seit letztem Snapshot"
-- Abdeckungs-Abschnitt: was in der .als steht, aber nicht ausgewertet wird
+Neu in v6.1.0:
+- Bugfix Zahlenformat: 8000 Hz / 600 ms / 200 ms werden nicht mehr durch rstrip('0') zu 8 / 6 / 2 verkuerzt
+- Clip-Automation-Ziel-IDs werden ueber die Parameter-Map (tmap) in echte Namen aufgeloest
+- Kompaktes KI-Briefing (SNAPSHOT_*_BRIEF.md, ~8-15 KB) zusaetzlich zum Voll-Snapshot
+- Vollstaendige Projektdatenbank (SNAPSHOT_*.json) inkl. aller MIDI-Noten, Glides, Geraete & Clips
 
 Nutzung: wird von der GUI automatisch geladen (spacedrop_v6.install(core)).
 CLI:  python3 spacedrop_v6.py <projekt.als|ordner>      |      python3 spacedrop_v6.py --selftest
@@ -27,7 +24,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-V6_VERSION = "6.0.0"
+V6_VERSION = "6.1.0"
 V6_UNITS_PER_ST = 8192.0 / 48.0   # Annahme: +-48 st Pitch-Bend-Bereich (170,667 pro Halbton)
 PLUGIN_RANGES = {("echoboy", "feedback"): 1.25}   # (plugin, parameter) -> Faktor roh(0-1) -> Anzeige im Plugin
 EQ_MODE_NAMES = {0: "LowCut48", 1: "LowCut12", 2: "LowShelf", 3: "Bell", 4: "Notch", 5: "HighShelf", 6: "HighCut12", 7: "HighCut48"}
@@ -36,6 +33,7 @@ V6_NOT_PARSED = ("GroovePool", "TrackDelay", "CrossFadeState", "MonitoringState"
 core = None
 A = M = sf = fnum = lin_to_db = midi_to_note = NOTE_NAMES = None
 _LAST = {}
+_TMAP = {}
 
 
 def _bind(c):
@@ -46,7 +44,18 @@ def _bind(c):
 
 
 def _f(v, nd=3):
-    return "-" if v is None else fnum(v, nd)
+    """Sichere Zahlenformatierung ohne den fnum(v, 0)-rstrip('0')-Bug bei ganzen Zahlen."""
+    if v is None:
+        return "-"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if nd <= 0:
+        return str(int(round(f)))
+    if f == int(f) and abs(f) < 1e9:
+        return str(int(f))
+    return f"{f:.{nd}f}".rstrip("0").rstrip(".")
 
 
 # ---------------------------------------------------------------- Geraete
@@ -61,7 +70,7 @@ def v6_mpe(dev):
     if dev.tag == "OriginalSimpler":
         bend = A(dev, "Globals/MpePitchBendRange") or M(dev, "Globals/MpePitchBendRange")
         if bend is not None:
-            bits.append(f"MPE-Bend-Range {fnum(bend, 0)} st")
+            bits.append(f"MPE-Bend-Range {_f(bend, 0)} st")
     return ", ".join(bits)
 
 
@@ -117,9 +126,9 @@ def _decorate(d, dev):
             for (pl, pn), fac in PLUGIN_RANGES.items():
                 if pl == d["plugin"].lower():
                     d["params"] = re.sub(r"(^|, )(" + re.escape(pn) + r")=(-?[\d.]+)(?=,|$)",
-                                         lambda m: f"{m.group(1)}{m.group(2)}={m.group(3)} (Plugin zeigt {fnum(sf(m.group(3)) * fac)})",
+                                         lambda m: f"{m.group(1)}{m.group(2)}={m.group(3)} (Plugin zeigt {_f(sf(m.group(3)) * fac)})",
                                          d["params"], flags=re.I)
-    except Exception as exc:  # nie den Snapshot verhindern
+    except Exception as exc:
         d["mpe"] = d.get("mpe") or ""
         d["params"] = (d.get("params") or "") + f" [v6-Fehler: {exc}]"
 
@@ -190,7 +199,11 @@ def v6_clip_extra(c, d):
     envs = []
     if c is not None:
         for e in c.iter("ClipEnvelope"):
-            envs.append((A(e, "EnvelopeTarget/PointeeId", "?"), len(list(e.iter("FloatEvent")))))
+            pid = A(e, "EnvelopeTarget/PointeeId", "?")
+            pts = list(e.iter("FloatEvent"))
+            vals = [sf(p.get("Value")) for p in pts if p.get("Value") is not None]
+            rng = f"{_f(min(vals), 2)}..{_f(max(vals), 2)}" if vals else ""
+            envs.append((pid, len(pts), rng))
     d["env_list"] = envs
 
 
@@ -240,7 +253,17 @@ def v6_transport(ls, ret_names):
     return L
 
 
-def v6_sections(tracks, scale, transport):
+def _resolve_target(pid, ls=None):
+    if pid in _TMAP:
+        return _TMAP[pid]
+    if ls is not None:
+        for el in ls.iter():
+            if el.tag == "AutomationTarget" and el.get("Id") == str(pid):
+                return f"ID {pid}"
+    return f"Ziel-ID {pid}"
+
+
+def v6_sections(tracks, scale, transport, ls=None):
     L = ["## Glides und Per-Note-Expression (v6)",
          "Pitch-Kurven pro Note (PerNoteEventList, CC -2). Ein Halbton entspricht 170,667 Einheiten bei +-48 st Bereich (Annahme). Harmonie-Tabelle und Fremdton-Pruefung nutzen den Zielton nach dem Glide."]
     n = 0
@@ -266,9 +289,12 @@ def v6_sections(tracks, scale, transport):
                 lp = c.get("loop")
                 L.append(f"- {t['name']} | {c['type']} {c['name']} T{c['start']:.0f}-{c['end']:.0f}: sichtbar {vis:g} Beats"
                          + (f" von {lp[2] - lp[1]:g} Beats Loop-Inhalt" if lp and lp[0] else "") + f"; {c.get('hidden_notes', 0)} Noten liegen hinter dem Clip-Ende und klingen nicht")
-            for pid, npts in c.get("env_list", []):
+            for env_item in c.get("env_list", []):
                 m += 1
-                L.append(f"- {t['name']} | {c['type']} {c['name']} T{c['start']:.0f}: Clip-Automation (Ziel-ID {pid}, {npts} Punkte)")
+                pid, npts = env_item[0], env_item[1]
+                rng = env_item[2] if len(env_item) > 2 and env_item[2] else ""
+                lbl = _resolve_target(pid, ls)
+                L.append(f"- {t['name']} | {c['type']} {c['name']} T{c['start']:.0f}: Clip-Automation ({lbl}, {npts} Punkte" + (f", Bereich {rng}" if rng else "") + ")")
         for a, b in zip(arr, arr[1:]):
             if b["sb"] < a["eb"] - 0.01:
                 m += 1
@@ -297,7 +323,7 @@ def v6_coverage(ls, tracks):
     return L
 
 
-# ---------------------------------------------------------------- Snapshot-Vergleich
+# ---------------------------------------------------------------- Snapshot-Datenbank & Briefing
 def v6_model(tracks, alerts, scale, tempo, ts, fhash):
     m = {"version": V6_VERSION, "time": datetime.datetime.now().isoformat(timespec="seconds"), "hash": fhash,
          "tempo": tempo, "ts": ts, "scale": scale["label"], "tracks": [], "alerts": [[s, x] for s, x in alerts]}
@@ -308,9 +334,11 @@ def v6_model(tracks, alerts, scale, tempo, ts, fhash):
             if c["type"] == "MIDI":
                 mm = c["midi"]
                 e.update(notes=mm.get("count", 0), sig=hashlib.md5(repr(mm.get("sig")).encode()).hexdigest()[:8],
-                         glides=len(mm.get("glides") or []))
+                         glides=len(mm.get("glides") or []),
+                         raw_notes=mm.get("raw") or [],
+                         glide_details=mm.get("glides") or [])
             else:
-                e.update(file=c.get("file"))
+                e.update(file=c.get("file"), warped=c.get("warped"), pitch=c.get("pitch"))
             clips.append(e)
         m["tracks"].append({"name": t["name"], "type": t["type"], "vol": t["vol"], "pan": t["pan"], "group": t["group"],
                             "sends": t["sends"], "in": t["in"], "out": t["out"], "active": t["active"],
@@ -318,6 +346,25 @@ def v6_model(tracks, alerts, scale, tempo, ts, fhash):
                                          "mpe": d.get("mpe", ""), "depth": d["depth"]} for d in t["devices"]],
                             "clips": clips, "autos": t["autos"]})
     return m
+
+
+def v6_brief_markdown(md):
+    """Erzeugt ein kompaktes KI-Briefing (~8-15 KB) ohne ASCII-Spektrogramme und Einzel-Clip-Listen."""
+    keep_sections = (
+        "## Aktualitaets-Check", "## Aenderungen seit letztem Snapshot", "## Projekt-Diagnose",
+        "## Struktur:", "## Harmonie-Verlauf", "## Glides und Per-Note-Expression",
+        "## Clip-Integritaet", "## Transport und Send-Modi", "## Mixer-Matrix",
+        "## Master-Kette", "## Abdeckung"
+    )
+    out = []
+    in_keep = True
+    for line in md.splitlines():
+        if line.startswith("## "):
+            in_keep = any(line.startswith(k) for k in keep_sections)
+        if in_keep:
+            out.append(line)
+    out.append("\n---\n*Kompaktes Briefing (v6.1). Fuer alle Einzel-Noten, Clips und Plugin-Details siehe die zugehoerige SNAPSHOT_*.json oder die volle SNAPSHOT_*.md.*\n")
+    return "\n".join(out)
 
 
 def v6_prev_model(od):
@@ -506,6 +553,8 @@ def install(c):
     def parse_devices(devs_el, tmap, ctx, depth=0):
         out = o_parse_devices(devs_el, tmap, ctx, depth)
         try:
+            if isinstance(tmap, dict):
+                _TMAP.update(tmap)
             tops = [d for d in out if d["depth"] == depth and d["kind"] != "branch"]
             els = list(devs_el) if devs_el is not None else []
             if len(tops) == len(els):
@@ -553,32 +602,38 @@ def install(c):
             model = v6_model(tracks, alerts, scale, tempo, ts, fhash)
             diff = v6_diff_lines(v6_prev_model(od), model)
             ls = _read_liveset(p)
-            secs = v6_sections(tracks, scale, v6_transport(ls, ret_names))
+            secs = v6_sections(tracks, scale, v6_transport(ls, ret_names), ls=ls)
             cov = v6_coverage(ls, tracks)
             _LAST["model"] = model
             md = md.replace("## Projekt-Diagnose", "\n".join(diff) + "\n## Projekt-Diagnose", 1) if "## Projekt-Diagnose" in md else \
                 md.replace("## Struktur: Arrangement-Energie", "\n".join(diff) + "\n## Struktur: Arrangement-Energie", 1)
             md = md.replace("## Mixer-Matrix", "\n".join(secs) + "\n## Mixer-Matrix", 1)
             md = md.replace("## Lese-Hinweise fuer die KI", "\n".join(cov) + "\n## Lese-Hinweise fuer die KI", 1)
-            md += ("- v6: Harmonie-Tabelle, Skalen-Passung und SIM nutzen bei Per-Note-Glides den Zielton nach dem Glide; die Kurven stehen im Abschnitt Glides. "
+            md += ("- v6.1: Harmonie-Tabelle, Skalen-Passung und SIM nutzen bei Per-Note-Glides den Zielton nach dem Glide; die Kurven stehen im Abschnitt Glides. "
                    "Plugin-Reglerwerte sind roh (0-1), ausser wenn 'Plugin zeigt' dabeisteht.\n")
+            _LAST["brief"] = v6_brief_markdown(md)
         except Exception as exc:
             md += f"\n- v6-Zusatzabschnitte konnten nicht erzeugt werden: {exc}\n"
         return md
 
     def analyze_als(als_path, progress_cb=None):
         _LAST.clear()
+        _TMAP.clear()
         res = o_analyze(als_path, progress_cb)
         try:
             out = Path(res["out_md"])
             model = _LAST.get("model")
+            brief = _LAST.get("brief")
             if model is not None:
                 od = out.parent
                 arch = od / "archiv"
-                for old in od.glob("SNAPSHOT_*.json"):
-                    arch.mkdir(exist_ok=True)
-                    shutil.move(str(old), str(arch / old.name))
+                for pat in ("SNAPSHOT_*.json", "SNAPSHOT_*_BRIEF.md"):
+                    for old in od.glob(pat):
+                        arch.mkdir(exist_ok=True)
+                        shutil.move(str(old), str(arch / old.name))
                 out.with_suffix(".json").write_text(json.dumps(model, ensure_ascii=False, indent=1), encoding="utf-8")
+                if brief:
+                    out.with_name(out.stem + "_BRIEF.md").write_text(brief, encoding="utf-8")
         except Exception:
             pass
         return res
@@ -607,6 +662,7 @@ def _selftest():
             f'<Notes><KeyTracks>{kt(84, ev(1, 0, 40))}{kt(91, ev(2, 0, 40))}{kt(96, ev(3, 0, 40))}</KeyTracks>'
             f'<PerNoteEventStore><EventLists>{pn(1, 28.04, 32, 170.666672)}{pn(2, 28.06, 32, 170.666672)}{pn(3, 28.04, 32, -170.666672)}</EventLists></PerNoteEventStore></Notes></MidiClip>')
     chords = (f'<MidiClip><CurrentStart Value="44"/><CurrentEnd Value="68"/><Name Value=""/><Loop><LoopStart Value="0"/><LoopEnd Value="32"/><StartRelative Value="0"/><LoopOn Value="true"/></Loop>'
+              f'<Envelopes><Envelopes><ClipEnvelope><EnvelopeTarget><PointeeId Value="777"/></EnvelopeTarget><Automation><Events><FloatEvent Time="0" Value="0.2"/><FloatEvent Time="4" Value="0.8"/></Events></Automation></ClipEnvelope></Envelopes></Envelopes>'
               f'<Notes><KeyTracks>{kt(85, ev(4, 0, 8))}{kt(92, ev(5, 0, 8))}{kt(95, ev(6, 0, 8))}{kt(85, ev(7, 24, 8))}</KeyTracks></Notes></MidiClip>')
     simp = ('<OriginalSimpler><On><Manual Value="true"/></On><Globals><MpePitchBendRange Value="48"/></Globals>'
             '<Filter><IsOn><Manual Value="true"/></IsOn><Slot><Value><SimplerFilter><Freq><Manual Value="8000"/></Freq><Res><Manual Value="0.15"/></Res></SimplerFilter></Value></Slot></Filter>'
@@ -616,7 +672,9 @@ def _selftest():
     eq = ('<Eq8><On><Manual Value="true"/></On><Bands.0><ParameterA><IsOn><Manual Value="true"/></IsOn><Freq><Manual Value="186"/></Freq><Gain><Manual Value="-15"/></Gain>'
           '<Q><Manual Value="0.71"/></Q><Mode><Manual Value="2"/></Mode></ParameterA></Bands.0></Eq8>')
     omni = ('<PluginDevice><On><Manual Value="true"/></On><MpeEnabled Value="true"/><MpeSettings><ZoneType Value="2"/><FirstNoteChannel Value="0"/><LastNoteChannel Value="7"/></MpeSettings>'
-            '<PluginDesc><Vst3PluginInfo><Name Value="Omnisphere"/></Vst3PluginInfo></PluginDesc><ParameterList/></PluginDevice>')
+            '<PluginDesc><Vst3PluginInfo><Name Value="Omnisphere"/></Vst3PluginInfo></PluginDesc><ParameterList>'
+            '<PluginFloatParameter><ParameterName Value="Cutoff"/><ParameterValue><Manual Value="0.5"/><AutomationTarget Id="777"/></ParameterValue></PluginFloatParameter>'
+            '</ParameterList></PluginDevice>')
     echo = ('<PluginDevice><On><Manual Value="true"/></On><PluginDesc><Vst3PluginInfo><Name Value="EchoBoy"/></Vst3PluginInfo></PluginDesc><ParameterList>'
             '<PluginFloatParameter><ParameterName Value="Feedback"/><ParameterValue><Manual Value="0.224"/></ParameterValue></PluginFloatParameter>'
             '<PluginFloatParameter><ParameterName Value="Mix"/><ParameterValue><Manual Value="1"/></ParameterValue></PluginFloatParameter></ParameterList></PluginDevice>')
@@ -642,15 +700,19 @@ def _selftest():
     res2 = c.analyze_als(str(als))
     md2 = Path(res2["out_md"]).read_text(encoding="utf-8")
     checks = {
-        "version": c.VERSION == V6_VERSION and "AbletonSpaceDrop v6.0.0" in md,
+        "version": c.VERSION == V6_VERSION and "AbletonSpaceDrop v6.1.0" in md,
         "glide_c5": "C5 -> C#5 (+1.00 st" in md, "glide_c6": "C6 -> B5 (-1.00 st" in md,
-        "mpe": "MPE AN (ZoneType 2, Kanal 0-7 roh)" in md, "simpler": "Filter AN: 8000 Hz, Res 15 %" in md and "S -69.7 dB" in md,
+        "mpe": "MPE AN (ZoneType 2, Kanal 0-7 roh)" in md,
+        "simpler_8000": "Filter AN: 8000 Hz, Res 15 %" in md and "D 200 ms" in md and "S -69.7 dB" in md,
+        "clip_auto_name": "Clip-Automation (Omnisphere:Cutoff, 2 Punkte, Bereich 0.2..0.8)" in md,
         "bend": "MPE-Bend-Range 48 st" in md, "m4l": "Max for Live: Producer_Pal.amxd" in md,
         "eqmode": "B1[m2:LowShelf]" in md, "echo": "Feedback=0.224 (Plugin zeigt 0.28)" in md,
         "hidden": "zeigen nur einen Teil" in md, "transport": "Loop-Klammer: AN, Takt 25 bis 33" in md,
         "harm_eff": any(("C#" in l and "G#" in l and "B" in l) for l in md.splitlines() if l.startswith("| T9-")),
         "diff0": "Kein frueherer Snapshot-JSON" in md, "diff1": "Sends A:" in md2 and "Aenderungen seit letztem Snapshot" in md2,
-        "json": any(Path(res2["out_dir"]).glob("SNAPSHOT_*.json")), "cov": "Abdeckung (v6)" in md,
+        "json": any(Path(res2["out_dir"]).glob("SNAPSHOT_*.json")),
+        "brief": any(Path(res2["out_dir"]).glob("SNAPSHOT_*_BRIEF.md")),
+        "cov": "Abdeckung (v6)" in md,
     }
     shutil.rmtree(tmp, ignore_errors=True)
     return checks, md
