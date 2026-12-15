@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-'''AbletonSpaceDrop v6.4.1 - 1-Klick Auto-Bounce + Analyse (macOS GUI-Automation mit Fallbacks).
+"""AbletonSpaceDrop v6.6 - Auto-Bounce mit Sicherheitspruefungen, Abbruch-Erkennung und Fallback.
 
-Sicherheit:
-- Aendert die .als-Datei NIEMALS direkt (ruft nur Abletons eigenes Cmd+S und Shift+Cmd+R auf).
-- Prueft zuerst per macOS-Systemabfrage (AXIsProcessTrusted), ob Bedienungshilfen erlaubt sind, und oeffnet bei Bedarf direkt die richtigen Systemeinstellungen.
-- Wenn Auto-Bounce nicht moeglich ist (z. B. Ableton laeuft nicht oder Export-Dialog abgebrochen),
-  faellt es sauber auf eine reine Analyse oder eine klare Schritt-fuer-Schritt-Anleitung zurueck.
-'''
-import os
+- Aendert die .als NIEMALS selbst (nur Abletons eigenes Cmd+S und Shift+Cmd+R).
+- Tasten werden nur gesendet, wenn macOS die Freigabe wirklich erteilt hat (AXIsProcessTrusted).
+- Weitere Tasten (Export bestaetigen, Pfad eintippen) gibt es nur, wenn das jeweilige Live-Fenster nachweislich offen ist.
+  Ist das nicht erkennbar, wechselt die App in den Hilfsmodus: Fenster offen lassen, du klickst selbst auf Export.
+- Abbruch: eigener Dialog 'Abbrechen' und Erkennung, wenn Live das Fenster schliesst, ohne Dateien zu schreiben.
+"""
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 ACCESSIBILITY_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+AUDIO_EXTS = {".wav", ".aif", ".aiff", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".caf"}
+SKIP_DIRS = {"Samples", "Backup", "Ableton Project Info", "archiv", ".git", "__pycache__"}
 
 
 def _osascript(script, timeout=15):
@@ -26,7 +27,7 @@ def _osascript(script, timeout=15):
 
 
 def _ax_trusted(prompt=False):
-    """Fragt macOS direkt, ob DIESER Prozess Bedienungshilfen nutzen darf (mit optionalem System-Dialog)."""
+    """Fragt macOS, ob DIESER Prozess Bedienungshilfen nutzen darf (mit optionalem System-Dialog)."""
     try:
         import ctypes
         ax = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
@@ -41,9 +42,7 @@ def _ax_trusted(prompt=False):
         cf.CFDictionaryCreate.restype = ctypes.c_void_p
         cf.CFDictionaryCreate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
                                           ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
-        keys = (ctypes.c_void_p * 1)(key.value)
-        vals = (ctypes.c_void_p * 1)(val.value)
-        d = cf.CFDictionaryCreate(None, keys, vals, 1, kcb, vcb)
+        d = cf.CFDictionaryCreate(None, (ctypes.c_void_p * 1)(key.value), (ctypes.c_void_p * 1)(val.value), 1, kcb, vcb)
         ax.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
         ax.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
         return bool(ax.AXIsProcessTrustedWithOptions(d))
@@ -52,148 +51,240 @@ def _ax_trusted(prompt=False):
 
 
 def check_accessibility():
-    """True nur, wenn macOS die Freigabe wirklich erteilt hat (Systemabfrage, kein Raten)."""
     t = _ax_trusted(prompt=False)
     if t is True:
         return True, ""
     if t is False:
-        _ax_trusted(prompt=True)  # loest den macOS-Dialog aus und traegt die App in die Liste ein
+        _ax_trusted(prompt=True)
         return False, "Bedienungshilfen nicht erlaubt"
-    return True, ""  # Systemabfrage nicht moeglich -> Fehlererkennung beim Ausfuehren uebernimmt
+    return True, ""
 
 
 def _is_permission_error(err):
     e = (err or "").lower()
-    return ("1002" in e or "not allowed to send keystrokes" in e or "assistive" in e or "-25211" in e
-            or "not allowed assistive" in e or "-1743" in e or "not authorized" in e)
+    return any(k in e for k in ("1002", "not allowed to send keystrokes", "assistive", "-25211", "-1743", "not authorized"))
 
 
 def open_accessibility_settings():
-    '''Oeffnet direkt Systemeinstellungen -> Datenschutz & Sicherheit -> Bedienungshilfen.'''
     try:
         subprocess.run(["open", ACCESSIBILITY_URL], check=False)
     except Exception:
         pass
 
 
+PERMISSION_TEXT = (
+    "ACCESSIBILITY_REQUIRED|"
+    "macOS erlaubt AbletonSpaceDrop noch nicht, Tasten zu senden (einmalige Freigabe).\n\n"
+    "1. Datenschutz & Sicherheit -> Bedienungshilfen: Schalter bei 'AbletonSpaceDrop' (und 'python3') auf AN.\n"
+    "   Nicht in der Liste? Auf '+' klicken, dann ~/Applications -> AbletonSpaceDrop.app waehlen.\n"
+    "2. AbletonSpaceDrop beenden (Cmd+Q) und neu starten.\n"
+    "3. Auto-Bounce erneut klicken; eine Automations-Abfrage ('System Events steuern') mit Erlauben bestaetigen.\n\n"
+    "Ohne Freigabe: In Ableton Shift+Cmd+R druecken, exportieren, dann hier nur analysieren."
+)
+
+
 def find_running_ableton():
-    '''Findet den exakten Prozessnamen einer laufenden Ableton Live Instanz (Live 11/12 Suite/Standard/Intro/Trial).'''
     ok, out, _ = _osascript('tell application "System Events" to get name of every process whose name contains "Live"')
     if not ok or not out:
         return None
     for nm in [x.strip() for x in out.split(",")]:
         if "ableton live" in nm.lower() or nm.lower() == "live":
             return nm
-    return out.split(",")[0].strip() if out else None
+    return out.split(",")[0].strip()
+
+
+def _dialog_count(proc):
+    """Anzahl Live-Fenster plus Sheets (None = nicht auslesbar). Steigt, wenn ein Dialog aufgeht."""
+    script = ('tell application "System Events"\n tell process "%s"\n set n to count of windows\n repeat with w in windows\n'
+              ' try\n set n to n + (count of sheets of w)\n end try\n end repeat\n return n\n end tell\nend tell' % proc)
+    ok, out, _ = _osascript(script, 8)
+    try:
+        return int(out) if ok else None
+    except ValueError:
+        return None
+
+
+def _keys(proc, body, timeout=25):
+    script = ('tell application "System Events"\n tell process "%s"\n set frontmost to true\n delay 0.4\n%s\n end tell\nend tell' % (proc, body))
+    ok, _, err = _osascript(script, timeout)
+    return ok, err
+
+
+def _audio_state(als_path, out_dir):
+    proj, od = Path(als_path).parent, Path(out_dir)
+    dirs = [od, od / "bounces", proj]
+    if proj.is_dir():
+        dirs += [s for s in proj.iterdir() if s.is_dir() and s != od and s.name not in SKIP_DIRS and not s.name.startswith(".")]
+    state = {}
+    for d in dirs:
+        if d.is_dir():
+            for f in d.iterdir():
+                try:
+                    if f.is_file() and f.suffix.lower() in AUDIO_EXTS and not f.name.startswith("."):
+                        st = f.stat()
+                        state[str(f)] = (st.st_mtime, st.st_size)
+                except OSError:
+                    pass
+    return state
+
+
+def _new_files(before, now):
+    return {p: v for p, v in now.items() if p not in before or v[0] > before[p][0] + 0.5 or v[1] != before[p][1]}
+
+
+class _CancelDialog:
+    """Eigenes 'Abbrechen'-Fenster (osascript), das parallel laeuft und per poll() abgefragt wird."""
+
+    def __init__(self, text):
+        self.text, self.p = text, None
+
+    def start(self):
+        t = self.text.replace("\\", "\\\\").replace('"', '\\"')
+        script = 'display dialog "%s" with title "AbletonSpaceDrop Auto-Bounce" buttons {"Abbrechen"} default button 1 giving up after 3600' % t
+        try:
+            self.p = subprocess.Popen(["osascript", "-e", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except Exception:
+            self.p = None
+
+    def cancelled(self):
+        if self.p is None or self.p.poll() is None:
+            return False
+        try:
+            out, err = self.p.communicate(timeout=1)
+        except Exception:
+            return True
+        return "gave up:true" not in (out or "")
+
+    def close(self):
+        if self.p is not None and self.p.poll() is None:
+            try:
+                self.p.terminate()
+            except Exception:
+                pass
 
 
 def trigger_ableton_bounce(als_path, out_dir, status_cb=None):
-    '''Fuehrt Cmd+S und Shift+Cmd+R -> Enter in Ableton Live aus und wartet auf neue Bounces.'''
+    """Cmd+S, Shift+Cmd+R, optional Export bestaetigen; wartet auf Dateien. Gibt (ok, Nachricht) zurueck."""
     log = status_cb or (lambda m: None)
     if sys.platform != "darwin":
         return False, "Auto-Bounce ist nur auf macOS verfuegbar."
-
-    ok_acc, _ = check_accessibility()
-    if not ok_acc:
+    if not check_accessibility()[0]:
         open_accessibility_settings()
-        return False, (
-            "ACCESSIBILITY_REQUIRED|"
-            "macOS erlaubt AbletonSpaceDrop noch nicht, Tasten zu senden. Das ist eine einmalige Freigabe.\n\n"
-            "Ich habe die Systemeinstellungen geoeffnet:\n"
-            "1. Datenschutz & Sicherheit -> Bedienungshilfen: Schalter bei 'AbletonSpaceDrop' (oder 'python3') auf AN.\n"
-            "   Steht die App nicht in der Liste: auf '+' klicken, dann ~/Applications -> AbletonSpaceDrop.app waehlen.\n"
-            "2. AbletonSpaceDrop komplett beenden (Cmd+Q) und neu starten - macOS uebernimmt die Freigabe erst dann.\n"
-            "3. Auto-Bounce erneut klicken. Falls macOS fragt 'AbletonSpaceDrop moechte System Events steuern': Erlauben.\n\n"
-            "Ohne Freigabe geht es trotzdem: In Ableton Shift+Cmd+R druecken und nach _SpaceDrop/bounces exportieren, dann hier nur analysieren."
-        )
-
+        return False, PERMISSION_TEXT
     proc = find_running_ableton()
     if not proc:
-        return False, (
-            "Ableton Live laeuft gerade nicht.\n"
-            "Oeffne dein Projekt in Ableton Live und klicke danach erneut auf Auto-Bounce."
-        )
+        return False, "Ableton Live laeuft nicht.\nOeffne dein Projekt in Live und klicke danach erneut auf Auto-Bounce."
 
-    bdir = Path(out_dir) / "bounces"
+    od = Path(out_dir)
+    bdir = od / "bounces"
     bdir.mkdir(parents=True, exist_ok=True)
-    before = {f.name: f.stat().st_mtime for f in bdir.glob("*") if f.is_file()}
-    before_root = {f.name: f.stat().st_mtime for f in Path(out_dir).glob("*") if f.is_file()}
-    before_proj = {f.name: f.stat().st_mtime for f in Path(als_path).parent.glob("*") if f.is_file()}
+    before = _audio_state(als_path, out_dir)
 
-    log(f"Aktiviere {proc} & speichere Projekt (Cmd+S)...")
-    bdir_str = str(bdir).replace("\\", "\\\\").replace('"', '\\"')
-    als_stem = Path(als_path).stem.replace("\\", "\\\\").replace('"', '\\"')
-    lines = [
-        'tell application "System Events"',
-        f'  tell process "{proc}"',
-        '    set frontmost to true',
-        '    delay 0.4',
-        '    keystroke "s" using {command down}',
-        '    delay 1.0',
-        '    keystroke "r" using {command down, shift down}',
-        '    delay 1.2',
-        '    key code 36',
-        '    delay 1.2',
-        '    keystroke "g" using {command down, shift down}',
-        '    delay 0.6',
-        f'    keystroke "{bdir_str}"',
-        '    delay 0.4',
-        '    key code 36',
-        '    delay 0.6',
-        f'    keystroke "{als_stem}"',
-        '    delay 0.3',
-        '    key code 36',
-        '    delay 0.5',
-        '    try',
-        '      if exists sheet 1 of window 1 then',
-        '        key code 36',
-        '      end if',
-        '    end try',
-        '  end tell',
-        'end tell',
-    ]
-    ok, _, err = _osascript("\n".join(lines), timeout=30)
+    log("Speichere das Projekt in Live (Cmd+S) ...")
+    ok, err = _keys(proc, '  keystroke "s" using {command down}\n  delay 1.2')
     if not ok:
         if _is_permission_error(err):
             _ax_trusted(prompt=True)
             open_accessibility_settings()
-            return False, (
-                "ACCESSIBILITY_REQUIRED|"
-                "macOS hat das Tastensenden blockiert (Fehler 1002).\n\n"
-                "1. In den geoeffneten Einstellungen (Bedienungshilfen) AbletonSpaceDrop / python3 auf AN stellen.\n"
-                "   Nicht in der Liste? '+' klicken -> ~/Applications -> AbletonSpaceDrop.app.\n"
-                "2. AbletonSpaceDrop beenden (Cmd+Q) und neu starten.\n"
-                "3. Auto-Bounce erneut klicken und eine evtl. Automations-Abfrage mit Erlauben bestaetigen."
-            )
-        return False, f"Ableton-Steuerung fehlgeschlagen: {err}\nFallback: Druecke in Ableton manuell Shift+Cmd+R -> Export."
+            return False, PERMISSION_TEXT
+        return False, "Ableton-Steuerung fehlgeschlagen: " + err
+    base = _dialog_count(proc)
 
-    log("Ableton rendert... warte auf fertige Bounces...")
-    exts = {".wav", ".aif", ".aiff", ".mp3", ".m4a", ".flac"}
+    log("Oeffne das Export-Fenster (Shift+Cmd+R) ...")
+    ok, err = _keys(proc, '  keystroke "r" using {command down, shift down}')
+    if not ok:
+        return False, "Export-Fenster liess sich nicht oeffnen: " + err
+
+    seen = False
+    if base is not None:
+        for _ in range(12):
+            time.sleep(0.4)
+            n = _dialog_count(proc)
+            if n is not None and n > base:
+                seen = True
+                break
+    log("Export-Fenster erkannt: " + ("ja" if seen else "nein (Live-Fenster ist fuer macOS nicht auslesbar)"))
+
+    auto = False
+    still_open = False
+    if seen:
+        n_now = _dialog_count(proc)
+        still_open = n_now is not None and n_now > base
+        if not still_open:
+            log("Das Export-Fenster ist schon wieder zu (in Live abgebrochen?): es wird nichts weiter gesendet.")
+    if seen and still_open:
+        log("Bestaetige den Export mit den zuletzt in Live gesetzten Einstellungen ...")
+        ok, _ = _keys(proc, "  key code 36")
+        panel = False
+        if ok:
+            time.sleep(1.5)
+            for _ in range(10):
+                n = _dialog_count(proc)
+                if n is not None and n > base:
+                    panel = True
+                    break
+                time.sleep(0.5)
+        if panel:
+            bstr = str(bdir).replace("\\", "\\\\").replace('"', '\\"')
+            stem = Path(als_path).stem.replace("\\", "\\\\").replace('"', '\\"')
+            body = ('  keystroke "g" using {command down, shift down}\n  delay 0.6\n  keystroke "%s"\n  delay 0.4\n  key code 36\n  delay 0.6\n'
+                    '  keystroke "%s"\n  delay 0.3\n  key code 36\n  delay 0.6\n'
+                    '  try\n   if exists sheet 1 of window 1 then key code 36\n  end try' % (bstr, stem))
+            ok, _ = _keys(proc, body)
+            auto = ok
+        else:
+            log("Kein Speichern-Fenster erkannt: nichts weiter getippt (Export evtl. in Live abgebrochen).")
+
+    if auto:
+        text = "Ableton rendert in den Ordner _SpaceDrop/bounces.\nAbbrechen beendet das Warten (den Live-Export brichst du in Live selbst ab)."
+    else:
+        text = ("Bitte im Export-Fenster von Ableton:\n1. Rendered Track: All Individual Tracks\n2. File Type: WAV, Bit Depth: 24\n"
+                "3. Export klicken (Ordner: _SpaceDrop/bounces oder dein Projektordner)\nSpaceDrop analysiert danach automatisch. Abbrechen beendet das Warten.")
+    dlg = _CancelDialog(text)
+    dlg.start()
+    log("Warte auf die gerenderten Dateien ..." if auto else "Warte darauf, dass du in Live auf Export klickst ...")
+
     t0 = time.time()
-    last_change = t0
-    found_new = False
-    sizes = {}
-    while time.time() - t0 < 300:
-        time.sleep(1.0)
-        cur = []
-        for d, prev in ((bdir, before), (Path(out_dir), before_root), (Path(als_path).parent, before_proj)):
-            if not d.is_dir():
+    last_sig, stable_since, gone_since, last_probe = None, None, None, 0.0
+    need_stable = 3.0 if seen else 10.0
+    try:
+        while True:
+            time.sleep(1.0)
+            if dlg.cancelled():
+                return False, "Auto-Bounce abgebrochen. Es wurde nichts analysiert; die Projektdatei ist unveraendert."
+            new = _new_files(before, _audio_state(als_path, out_dir))
+            if new:
+                sig = sorted((p, v[1]) for p, v in new.items())
+                if sig != last_sig:
+                    last_sig, stable_since = sig, time.time()
+                    continue
+                busy = False
+                if seen:
+                    n = _dialog_count(proc)
+                    busy = n is not None and base is not None and n > base
+                if not busy and time.time() - stable_since >= need_stable:
+                    return True, f"{len(new)} Datei(en) von Ableton gerendert."
+                if time.time() - t0 > 3600:
+                    return False, "Der Export dauert ungewoehnlich lange; Wartezeit nach 60 Minuten beendet."
                 continue
-            for f in d.iterdir():
-                if f.is_file() and f.suffix.lower() in exts:
-                    mt = f.stat().st_mtime
-                    sz = f.stat().st_size
-                    if mt > prev.get(f.name, 0) + 0.5:
-                        found_new = True
-                        if sizes.get(str(f)) != sz:
-                            sizes[str(f)] = sz
-                            last_change = time.time()
-                        cur.append(f)
-        if found_new and (time.time() - last_change) >= 2.5:
-            log(f"{len(cur)} neue Bounce-Datei(en) fertig!")
-            return True, f"{len(cur)} Bounce(s) erfolgreich von Ableton gerendert."
-        if not found_new and (time.time() - t0) > 25:
-            log("Warte auf Ableton-Export (falls ein Dialog offen ist, kurz Enter druecken)...")
-    if found_new:
-        return True, "Bounce abgeschlossen (Timeout-Ende)."
-    return False, "Keine neuen Bounces innerhalb von 5 Min erkannt. Du kannst in Ableton einfach manuell Shift+Cmd+R druecken."
+            if seen and time.time() - last_probe >= 2.0:
+                last_probe = time.time()
+                n = _dialog_count(proc)
+                if n is not None and base is not None and n <= base:
+                    gone_since = gone_since or time.time()
+                    if time.time() - gone_since >= 12.0:
+                        return False, "In Ableton wurde abgebrochen: Das Export-Fenster ist zu und es wurden keine Dateien geschrieben."
+                else:
+                    gone_since = None
+            if time.time() - t0 > 240:
+                return False, "Innerhalb von 4 Minuten ist keine neue Audio-Datei entstanden (in Ableton evtl. abgebrochen)."
+    finally:
+        dlg.close()
+
+
+try:  # aktiviert die robuste Bounce-Analyse (spacedrop_bounce.py), falls vorhanden
+    import spacedrop_bounce as _bounce
+    import spacedrop_v6 as _v6
+    _bounce.install(_v6)
+except Exception:
+    pass

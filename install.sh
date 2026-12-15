@@ -26,7 +26,7 @@ fi
 pkill -f ableton_spacedrop_gui.py >/dev/null 2>&1 || true
 pkill -f ableton_spacedrop_launch.py >/dev/null 2>&1 || true
 
-for f in ableton_spacedrop_core.py ableton_spacedrop_gui.py spacedrop_v6.py spacedrop_autobounce.py ableton_spacedrop_launch.py; do
+for f in ableton_spacedrop_core.py ableton_spacedrop_gui.py spacedrop_v6.py spacedrop_bounce.py spacedrop_autobounce.py ableton_spacedrop_launch.py; do
   if [[ -f "$SRC_DIR/$f" ]]; then
     cp "$SRC_DIR/$f" "$APP_CODE/$f"
   else
@@ -54,6 +54,11 @@ echo "Running v6 self-test ..."
 if ! "$VENV/bin/python" "$APP_CODE/spacedrop_v6.py" --selftest; then
   echo "WARNING: v6 self-test failed. The app will start without the v6 extension."
   rm -f "$APP_CODE/spacedrop_v6.py"
+fi
+echo "Running bounce self-test ..."
+if ! "$VENV/bin/python" "$APP_CODE/spacedrop_bounce.py" --selftest; then
+  echo "WARNING: bounce self-test failed. The built-in bounce analysis is used instead."
+  rm -f "$APP_CODE/spacedrop_bounce.py"
 fi
 
 "$VENV/bin/python" - <<'PY_BUNDLE'
@@ -122,7 +127,7 @@ finally:
 
 plist = {
     "CFBundleName": "AbletonSpaceDrop", "CFBundleDisplayName": "Ableton SpaceDrop",
-    "CFBundleIdentifier": "local.abletonspacedrop", "CFBundleVersion": "6.4.0", "CFBundleShortVersionString": "6.4.0",
+    "CFBundleIdentifier": "local.abletonspacedrop", "CFBundleVersion": "6.6.0", "CFBundleShortVersionString": "6.6.0",
     "CFBundleExecutable": "AbletonSpaceDrop", "CFBundleIconFile": "AppIcon", "CFBundlePackageType": "APPL",
     "NSHighResolutionCapable": True,
     "CFBundleDocumentTypes": [{"CFBundleTypeName": "Ableton Live Set", "CFBundleTypeExtensions": ["als"],
