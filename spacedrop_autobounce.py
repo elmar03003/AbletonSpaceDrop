@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AbletonSpaceDrop v6.7 - Auto-Bounce mit Sicherheitspruefungen, Abbruch-Erkennung und Fallback.
+"""AbletonSpaceDrop v6.8 - Auto-Bounce mit Sicherheitspruefungen, Abbruch-Erkennung und Fallback.
 
 - Aendert die .als NIEMALS selbst (nur Abletons eigenes Cmd+S und Shift+Cmd+R).
 - Tasten werden nur gesendet, wenn macOS die Freigabe wirklich erteilt hat (AXIsProcessTrusted).
@@ -131,40 +131,73 @@ def _read_brace(als_path):
         return None
 
 
-_PROBE_SCRIPT = (
-    'tell application "System Events"\n tell process "%s"\n set out to ""\n try\n set els to entire contents of window 1\n'
-    ' if (count of els) > 300 then set els to items 1 thru 300 of els\n repeat with e in els\n set r to ""\n set n to ""\n set v to ""\n'
-    ' try\n set r to role of e as text\n end try\n try\n set n to name of e as text\n end try\n try\n set v to value of e as text\n end try\n'
-    ' set out to out & r & " | " & n & " | " & v & linefeed\n end repeat\n end try\n return out\n end tell\nend tell'
-)
-
-_SET_SCRIPT = (
-    'tell application "System Events"\n tell process "%s"\n set done to ""\n try\n set els to entire contents of window 1\n repeat with e in els\n try\n'
-    ' if role of e is "AXPopUpButton" then\n set v to value of e as text\n set wanted to ""\n'
-    ' if v is in {"Main", "Master", "Selected Tracks Only"} then set wanted to "All Individual Tracks"\n'
-    ' if v is in {"MP3", "AIFF", "FLAC", "Ogg Vorbis"} then set wanted to "WAV"\n'
-    ' if v is "16" then set wanted to "24"\n if v is "16 Bit" then set wanted to "24 Bit"\n'
-    ' if wanted is not "" and wanted is not v then\n click e\n delay 0.4\n click menu item wanted of menu 1 of e\n delay 0.3\n'
-    ' set done to done & v & " -> " & wanted & "; "\n end if\n end if\n end try\n end repeat\n end try\n return done\n end tell\nend tell'
+_TABFOCUS_SCRIPT = (
+    'tell application "System Events"\n tell process "%s"\n try\n set mi to menu item "Use Tab Key to Move Focus" of menu "Navigate" of menu bar 1\n'
+    ' set m to value of attribute "AXMenuItemMarkChar" of mi\n if m is missing value or m is "" then\n click mi\n return "enabled"\n end if\n return "already"\n'
+    ' on error\n return "error"\n end try\n end tell\nend tell'
 )
 
 
-def _ax_probe(proc):
-    """Schreibt die fuer macOS sichtbaren Bedienelemente des Export-Fensters in eine Logdatei (Diagnose)."""
-    ok, out, err = _osascript(_PROBE_SCRIPT % proc, 25)
-    try:
-        d = Path.home() / "Library" / "Logs" / "AbletonSpaceDrop"
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "export_dialog_probe.txt").write_text((out if ok else "FEHLER: " + err) + "\n", encoding="utf-8")
-    except OSError:
-        pass
-    return len([ln for ln in (out or "").splitlines() if ln.strip()]) if ok else 0
+def _ensure_tab_focus(proc):
+    """Stellt sicher, dass Navigate > Use Tab Key to Move Focus in Live aktiv ist (Menueleiste ist fuer macOS lesbar)."""
+    ok, out, _ = _osascript(_TABFOCUS_SCRIPT % proc, 10)
+    return ok and out in ("already", "enabled")
 
 
-def _ax_set_options(proc):
-    """Versucht Rendered Track=All Individual Tracks und File Type=WAV zu setzen, falls Live die Elemente freigibt."""
-    ok, out, _ = _osascript(_SET_SCRIPT % proc, 40)
-    return out if ok else ""
+def _bbs_start(beats):
+    """Beat-Position (0-basiert) -> Bar, Beat, Sechzehntel (1-basiert) wie in Lives Render-Start-Feld."""
+    bar = int(beats // 4) + 1
+    beat = int(beats % 4) + 1
+    six = int(round((beats % 1) * 4)) + 1
+    if six > 4:
+        six = 1
+        beat += 1
+    if beat > 4:
+        beat = 1
+        bar += 1
+    return bar, beat, six
+
+
+def _bbs_length(beats):
+    """Laenge in Beats -> Bars, Beats, Sechzehntel (0-basiert) wie im Render-Length-Feld."""
+    bars = int(beats // 4)
+    beat = int(beats % 4)
+    six = int(round((beats % 1) * 4))
+    if six > 3:
+        six = 0
+        beat += 1
+    if beat > 3:
+        beat = 0
+        bars += 1
+    return bars, beat, six
+
+
+def _fill_body(brace):
+    """AppleScript-Tasten fuer das Export-Fenster (Tab-Fokus): Rendered Track = All Individual Tracks, optional Start/Laenge.
+    Reihenfolge laut Test: Fokus startet auf Export, Tab -> Cancel, Tab -> Rendered Track, Tab -> Render Start, Tab -> Render Length.
+    Zahlenfelder: Ziffern tippen, '.' springt zum naechsten Teilfeld (Bar.Beat.16tel), Return bestaetigt (Live-Handbuch)."""
+    d = "  delay 0.25\n"
+    tab = "  key code 48\n" + d
+    back = "  key code 48 using {shift down}\n" + d
+    up = "  key code 126\n  delay 0.12\n"
+    down = "  key code 125\n" + d
+    ret = "  key code 36\n" + d
+
+    def num(parts):
+        out = ""
+        for k, p in enumerate(parts):
+            out += '  keystroke "%d"\n  delay 0.15\n' % p
+            if k < 2:
+                out += '  keystroke "."\n  delay 0.15\n'
+        return out + ret
+
+    body = tab + tab + up * 4 + down
+    steps_back = 2
+    if brace:
+        st, ln = brace
+        body += tab + num(_bbs_start(st)) + tab + num(_bbs_length(ln))
+        steps_back = 4
+    return body + back * steps_back
 
 
 def _audio_state(als_path, out_dir):
@@ -252,6 +285,8 @@ def trigger_ableton_bounce(als_path, out_dir, status_cb=None):
         _keys(proc, '  keystroke "l" using {command down, shift down}\n  delay 0.6')
     else:
         log("Loop-Klammer deckt (fast) den ganzen Song oder ist kuerzer als 2 Takte: es wird der ganze Song gerendert.")
+    tab_ok = _ensure_tab_focus(proc)
+    log("Tab-Navigation in Live: " + ("aktiv" if tab_ok else "nicht pruefbar (Navigate-Menue)"))
     base = _dialog_count(proc)
 
     log("Oeffne das Export-Fenster (Shift+Cmd+R) ...")
@@ -277,12 +312,19 @@ def trigger_ableton_bounce(als_path, out_dir, status_cb=None):
         if not still_open:
             log("Das Export-Fenster ist schon wieder zu (in Live abgebrochen?): es wird nichts weiter gesendet.")
     if seen and still_open:
-        n_el = _ax_probe(proc)
-        log(f"Export-Fenster: {n_el} Bedienelemente fuer macOS sichtbar (Details: ~/Library/Logs/AbletonSpaceDrop/export_dialog_probe.txt).")
-        changed = _ax_set_options(proc)
-        log("Einstellungen automatisch gesetzt: " + changed if changed else "Rendered Track/Format konnten nicht automatisch gesetzt werden (Live gibt die Auswahlfelder nicht frei).")
-        log("Bestaetige den Export mit den zuletzt in Live gesetzten Einstellungen ...")
-        ok, _ = _keys(proc, "  key code 36")
+        ok = False
+        if tab_ok:
+            fill = (brace[0], brace[1]) if (brace and brace[1] >= 8.0 and brace[1] < brace[2] - 4.0) else None
+            if fill:
+                log("Tastatur: Rendered Track = All Individual Tracks, Start %d.%d.%d, Laenge %d.%d.%d ..." % (_bbs_start(fill[0]) + _bbs_length(fill[1])))
+            else:
+                log("Tastatur: Rendered Track = All Individual Tracks (ganzer Song) ...")
+            ok, _ = _keys(proc, _fill_body(fill), timeout=90)
+            if ok:
+                log("Bestaetige den Export (Fokus auf Export, Return) ...")
+                ok, _ = _keys(proc, "  key code 36")
+        else:
+            log("Tab-Navigation nicht aktiv: es wird nichts automatisch bestaetigt, bitte Einstellungen im Export-Fenster selbst pruefen.")
         panel = False
         if ok:
             time.sleep(1.5)
@@ -354,5 +396,14 @@ try:  # aktiviert die robuste Bounce-Analyse (spacedrop_bounce.py), falls vorhan
     import spacedrop_bounce as _bounce
     import spacedrop_v6 as _v6
     _bounce.install(_v6)
+    _orig_fb = _bounce.find_bounces
+    _LOSSY = {".mp3", ".m4a", ".aac", ".ogg", ".opus"}
+
+    def _find_without_lossy_duplicates(als_path, out_dir):
+        files = _orig_fb(als_path, out_dir)
+        lossless = {Path(f).stem for f in files if Path(f).suffix.lower() not in _LOSSY}
+        return [f for f in files if Path(f).suffix.lower() not in _LOSSY or Path(f).stem not in lossless]
+
+    _bounce.find_bounces = _find_without_lossy_duplicates
 except Exception:
     pass
