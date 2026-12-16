@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""AbletonSpaceDrop v6.6 - Auto-Bounce mit Sicherheitspruefungen, Abbruch-Erkennung und Fallback.
+"""AbletonSpaceDrop v6.7 - Auto-Bounce mit Sicherheitspruefungen, Abbruch-Erkennung und Fallback.
 
 - Aendert die .als NIEMALS selbst (nur Abletons eigenes Cmd+S und Shift+Cmd+R).
 - Tasten werden nur gesendet, wenn macOS die Freigabe wirklich erteilt hat (AXIsProcessTrusted).
@@ -8,9 +8,11 @@
   Ist das nicht erkennbar, wechselt die App in den Hilfsmodus: Fenster offen lassen, du klickst selbst auf Export.
 - Abbruch: eigener Dialog 'Abbrechen' und Erkennung, wenn Live das Fenster schliesst, ohne Dateien zu schreiben.
 """
+import gzip
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ACCESSIBILITY_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -110,6 +112,61 @@ def _keys(proc, body, timeout=25):
     return ok, err
 
 
+def _read_brace(als_path):
+    """(Start, Laenge, Songende) der Loop-Klammer in Beats aus der frisch gespeicherten .als (nur lesen)."""
+    try:
+        raw = Path(als_path).read_bytes()
+        root = ET.fromstring(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+        tr = root.find("LiveSet/Transport")
+        st = float(tr.find("LoopStart").get("Value"))
+        ln = float(tr.find("LoopLength").get("Value"))
+        end = 0.0
+        for e in root.iter("CurrentEnd"):
+            try:
+                end = max(end, float(e.get("Value")))
+            except (TypeError, ValueError):
+                pass
+        return st, ln, end
+    except Exception:
+        return None
+
+
+_PROBE_SCRIPT = (
+    'tell application "System Events"\n tell process "%s"\n set out to ""\n try\n set els to entire contents of window 1\n'
+    ' if (count of els) > 300 then set els to items 1 thru 300 of els\n repeat with e in els\n set r to ""\n set n to ""\n set v to ""\n'
+    ' try\n set r to role of e as text\n end try\n try\n set n to name of e as text\n end try\n try\n set v to value of e as text\n end try\n'
+    ' set out to out & r & " | " & n & " | " & v & linefeed\n end repeat\n end try\n return out\n end tell\nend tell'
+)
+
+_SET_SCRIPT = (
+    'tell application "System Events"\n tell process "%s"\n set done to ""\n try\n set els to entire contents of window 1\n repeat with e in els\n try\n'
+    ' if role of e is "AXPopUpButton" then\n set v to value of e as text\n set wanted to ""\n'
+    ' if v is in {"Main", "Master", "Selected Tracks Only"} then set wanted to "All Individual Tracks"\n'
+    ' if v is in {"MP3", "AIFF", "FLAC", "Ogg Vorbis"} then set wanted to "WAV"\n'
+    ' if v is "16" then set wanted to "24"\n if v is "16 Bit" then set wanted to "24 Bit"\n'
+    ' if wanted is not "" and wanted is not v then\n click e\n delay 0.4\n click menu item wanted of menu 1 of e\n delay 0.3\n'
+    ' set done to done & v & " -> " & wanted & "; "\n end if\n end if\n end try\n end repeat\n end try\n return done\n end tell\nend tell'
+)
+
+
+def _ax_probe(proc):
+    """Schreibt die fuer macOS sichtbaren Bedienelemente des Export-Fensters in eine Logdatei (Diagnose)."""
+    ok, out, err = _osascript(_PROBE_SCRIPT % proc, 25)
+    try:
+        d = Path.home() / "Library" / "Logs" / "AbletonSpaceDrop"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "export_dialog_probe.txt").write_text((out if ok else "FEHLER: " + err) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return len([ln for ln in (out or "").splitlines() if ln.strip()]) if ok else 0
+
+
+def _ax_set_options(proc):
+    """Versucht Rendered Track=All Individual Tracks und File Type=WAV zu setzen, falls Live die Elemente freigibt."""
+    ok, out, _ = _osascript(_SET_SCRIPT % proc, 40)
+    return out if ok else ""
+
+
 def _audio_state(als_path, out_dir):
     proj, od = Path(als_path).parent, Path(out_dir)
     dirs = [od, od / "bounces", proj]
@@ -188,6 +245,13 @@ def trigger_ableton_bounce(als_path, out_dir, status_cb=None):
             open_accessibility_settings()
             return False, PERMISSION_TEXT
         return False, "Ableton-Steuerung fehlgeschlagen: " + err
+    brace = _read_brace(als_path)
+    if brace and brace[1] >= 8.0 and brace[1] < brace[2] - 4.0:
+        st, ln, _end = brace
+        log(f"Setze die Loop-Klammer Takt {st / 4 + 1:g} bis {(st + ln) / 4 + 1:g} als Auswahl (Cmd+Shift+L, Arrangement-Ansicht noetig) ...")
+        _keys(proc, '  keystroke "l" using {command down, shift down}\n  delay 0.6')
+    else:
+        log("Loop-Klammer deckt (fast) den ganzen Song oder ist kuerzer als 2 Takte: es wird der ganze Song gerendert.")
     base = _dialog_count(proc)
 
     log("Oeffne das Export-Fenster (Shift+Cmd+R) ...")
@@ -213,6 +277,10 @@ def trigger_ableton_bounce(als_path, out_dir, status_cb=None):
         if not still_open:
             log("Das Export-Fenster ist schon wieder zu (in Live abgebrochen?): es wird nichts weiter gesendet.")
     if seen and still_open:
+        n_el = _ax_probe(proc)
+        log(f"Export-Fenster: {n_el} Bedienelemente fuer macOS sichtbar (Details: ~/Library/Logs/AbletonSpaceDrop/export_dialog_probe.txt).")
+        changed = _ax_set_options(proc)
+        log("Einstellungen automatisch gesetzt: " + changed if changed else "Rendered Track/Format konnten nicht automatisch gesetzt werden (Live gibt die Auswahlfelder nicht frei).")
         log("Bestaetige den Export mit den zuletzt in Live gesetzten Einstellungen ...")
         ok, _ = _keys(proc, "  key code 36")
         panel = False
